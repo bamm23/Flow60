@@ -5,7 +5,7 @@
     android:background="#000000"
     android:keepScreenOn="true">
 
-    <!-- Vista OpenGL ES 3.0 para MEMC 60 FPS + Post-procesado + Estirado 16:9 -->
+    <!-- Vista OpenGL ES 3.0 para MEMC 60 FPS + Post-procesado + Estirado Vertical -->
     <com.lite.stremioplayer.MemcGLSurfaceView
         android:id="@+id/surfaceView"
         android:layout_width="match_parent"
@@ -35,22 +35,38 @@
         android:textSize="18sp"
         android:visibility="gone" />
 
-    <!-- Indicador rápido flotante para Pausa/Play o Adelantar/Retroceder sin abrir el OSD -->
-    <TextView
-        android:id="@+id/tvQuickFeedback"
+    <!-- Indicador rápido flotante (Pausa/Play o Adelantar/Retroceder con mini barra de progreso) -->
+    <LinearLayout
+        android:id="@+id/quickFeedbackContainer"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="36dp"
-        android:background="#CC000000"
+        android:layout_marginTop="34dp"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
         android:paddingStart="24dp"
         android:paddingTop="10dp"
         android:paddingEnd="24dp"
         android:paddingBottom="10dp"
-        android:textColor="#FFFFFF"
-        android:textSize="20sp"
-        android:textStyle="bold"
-        android:visibility="gone" />
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvQuickFeedback"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#FFFFFF"
+            android:textSize="19sp"
+            android:textStyle="bold" />
+
+        <ProgressBar
+            android:id="@+id/quickSeekBar"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="320dp"
+            android:layout_height="6dp"
+            android:layout_marginTop="8dp"
+            android:max="1000"
+            android:visibility="gone" />
+    </LinearLayout>
 
     <!-- Panel OSD minimalista para Control Remoto (se abre solo con flecha ABAJO) -->
     <LinearLayout
@@ -61,28 +77,46 @@
         android:background="#D9000000"
         android:orientation="vertical"
         android:paddingStart="24dp"
-        android:paddingTop="18dp"
+        android:paddingTop="16dp"
         android:paddingEnd="24dp"
         android:paddingBottom="20dp"
         android:visibility="gone">
 
-        <TextView
-            android:id="@+id/tvTime"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="00:00:00 / 00:00:00"
-            android:textColor="#FFFFFF"
-            android:textSize="16sp"
-            android:textStyle="bold" />
-
-        <ProgressBar
-            android:id="@+id/progressBar"
-            style="?android:attr/progressBarStyleHorizontal"
+        <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="8dp"
-            android:layout_marginTop="8dp"
-            android:layout_marginBottom="14dp"
-            android:max="1000" />
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/tvTime"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="00:00:00 / 00:00:00"
+                android:textColor="#FFFFFF"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvSeekHint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="16dp"
+                android:text="▲ Sube para mover la barra"
+                android:textColor="#BBBBBB"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+        <!-- Barra de progreso seleccionable con flecha ARRIBA -->
+        <SeekBar
+            android:id="@+id/seekBar"
+            android:layout_width="match_parent"
+            android:layout_height="32dp"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="10dp"
+            android:focusable="true"
+            android:max="1000"
+            android:nextFocusDown="@id/btnPlayPause" />
 
         <!-- Fila 1: Controles principales de reproducción e imagen -->
         <LinearLayout
@@ -97,6 +131,7 @@
                 android:layout_height="44dp"
                 android:focusable="true"
                 android:minWidth="56dp"
+                android:nextFocusUp="@id/seekBar"
                 android:text="⏸"
                 android:textAllCaps="false"
                 android:textSize="18sp" />
@@ -107,6 +142,7 @@
                 android:layout_height="44dp"
                 android:layout_marginStart="10dp"
                 android:focusable="true"
+                android:nextFocusUp="@id/seekBar"
                 android:text="🔊 Audio"
                 android:textAllCaps="false"
                 android:textSize="14sp" />
@@ -117,6 +153,7 @@
                 android:layout_height="44dp"
                 android:layout_marginStart="10dp"
                 android:focusable="true"
+                android:nextFocusUp="@id/seekBar"
                 android:text="CC"
                 android:textAllCaps="false"
                 android:textSize="15sp"
@@ -128,6 +165,7 @@
                 android:layout_height="44dp"
                 android:layout_marginStart="10dp"
                 android:focusable="true"
+                android:nextFocusUp="@id/seekBar"
                 android:text="⛶ 16:9"
                 android:textAllCaps="false"
                 android:textSize="14sp" />
@@ -138,7 +176,8 @@
                 android:layout_height="44dp"
                 android:layout_marginStart="10dp"
                 android:focusable="true"
-                android:text="⚡ 60 FPS: ON"
+                android:nextFocusUp="@id/seekBar"
+                android:text="⚡ 60 FPS: Fluido"
                 android:textAllCaps="false"
                 android:textSize="14sp" />
 
@@ -148,6 +187,7 @@
                 android:layout_height="44dp"
                 android:layout_marginStart="10dp"
                 android:focusable="true"
+                android:nextFocusUp="@id/seekBar"
                 android:text="🎨 Imagen"
                 android:textAllCaps="false"
                 android:textSize="14sp" />
