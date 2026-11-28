@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.PorterDuff
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
@@ -13,6 +14,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -22,6 +24,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.media3.common.C
@@ -50,10 +53,13 @@ class PlayerActivity : Activity() {
     private lateinit var surfaceView: MemcGLSurfaceView
     private lateinit var subtitleView: SubtitleView
     private lateinit var tvStatus: TextView
+    private lateinit var quickFeedbackContainer: LinearLayout
     private lateinit var tvQuickFeedback: TextView
+    private lateinit var quickSeekBar: ProgressBar
     private lateinit var osdContainer: LinearLayout
     private lateinit var tvTime: TextView
-    private lateinit var progressBar: ProgressBar
+    private lateinit var tvSeekHint: TextView
+    private lateinit var seekBar: SeekBar
 
     private lateinit var btnPlayPause: Button
     private lateinit var btnAudio: Button
@@ -70,14 +76,21 @@ class PlayerActivity : Activity() {
     private var currentStreamKey: String = ""
     private var currentVideoUri: Uri? = null
     private var backPressedTime: Long = 0L
-    private var isVerticalStretch = true
     private var currentVideoWidth = 0
     private var currentVideoHeight = 0
 
-    // Control de búsqueda progresiva (toque corto 10s, toque continuo más rápido)
+    // Modos de estirado vertical sin recortar laterales (elimina franjas negras horizontales incrustadas)
+    private val aspectLabels = arrayOf("⛶ 16:9", "⛶ Estirar +15%", "⛶ Estirar +25%", "⛶ Estirar +35%", "⛶ Original")
+    private val aspectZooms = floatArrayOf(1.00f, 1.15f, 1.25f, 1.35f, 1.00f)
+    private var aspectModeIndex = 0 // 0 = 16:9, 1..3 = Estirado vertical forzado, 4 = Original
+
+    // Control de búsqueda progresiva controlada (evita llegar al final en 2 segundos)
     private var isHoldingSeek = false
+    private var holdingFromOsdSeekBar = false
     private var pendingSeekMs = 0L
     private var totalSeekDeltaMs = 0L
+    private var seekStartElapsedMs = 0L
+    private var lastSeekTickElapsedMs = 0L
 
     // Estado de interpolación MEMC (0 = OFF, 1 = Suave, 2 = Fluido) y control térmico
     private var userMemcMode = MemcRenderer.MODE_FLUID
@@ -103,9 +116,8 @@ class PlayerActivity : Activity() {
     // Preferencias de apariencia de subtítulos
     private val subSizeValues = floatArrayOf(18f, 22f, 26f, 32f, 38f)
     private val subSizePercentLabels = arrayOf("80%", "100%", "120%", "145%", "170%")
-    private var subSizeIndex = 2 // Por defecto: 120% (26sp)
+    private var subSizeIndex = 2
 
-    // Opacidades reales bien diferenciadas en TV (sin sombra opaca detrás)
     private val subBgValues = intArrayOf(
         Color.TRANSPARENT,        // 0%
         Color.argb(77, 0, 0, 0),  // 30%
@@ -118,7 +130,7 @@ class PlayerActivity : Activity() {
     private val progressRunnable = object : Runnable {
         override fun run() {
             val exo = player
-            if (exo != null && exo.isPlaying) {
+            if (exo != null && exo.isPlaying && !isHoldingSeek) {
                 val pos = exo.currentPosition
                 val dur = exo.duration
                 if (pos > 0) {
@@ -127,12 +139,12 @@ class PlayerActivity : Activity() {
                 }
                 if (osdContainer.visibility == View.VISIBLE && dur > 0) {
                     tvTime.text = "${formatTime(pos)} / ${formatTime(dur)}"
-                    progressBar.progress = ((pos * 1000) / dur).toInt()
+                    seekBar.progress = ((pos * 1000) / dur).toInt()
                 }
             }
 
             thermalTickCounter++
-            if (thermalTickCounter >= 15) { // 15 * 2s = 30 segundos
+            if (thermalTickCounter >= 15) { // 30 segundos
                 thermalTickCounter = 0
                 checkThermalStatus()
             }
@@ -146,7 +158,7 @@ class PlayerActivity : Activity() {
     }
 
     private val hideFeedbackRunnable = Runnable {
-        tvQuickFeedback.visibility = View.GONE
+        quickFeedbackContainer.visibility = View.GONE
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -157,10 +169,13 @@ class PlayerActivity : Activity() {
         surfaceView = findViewById(R.id.surfaceView)
         subtitleView = findViewById(R.id.subtitleView)
         tvStatus = findViewById(R.id.tvStatus)
+        quickFeedbackContainer = findViewById(R.id.quickFeedbackContainer)
         tvQuickFeedback = findViewById(R.id.tvQuickFeedback)
+        quickSeekBar = findViewById(R.id.quickSeekBar)
         osdContainer = findViewById(R.id.osdContainer)
         tvTime = findViewById(R.id.tvTime)
-        progressBar = findViewById(R.id.progressBar)
+        tvSeekHint = findViewById(R.id.tvSeekHint)
+        seekBar = findViewById(R.id.seekBar)
 
         btnPlayPause = findViewById(R.id.btnPlayPause)
         btnAudio = findViewById(R.id.btnAudio)
@@ -178,6 +193,7 @@ class PlayerActivity : Activity() {
         val prefs = getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
         subSizeIndex = prefs.getInt("sub_size_index", 2).coerceIn(0, subSizeValues.lastIndex)
         subBgIndex = prefs.getInt("sub_bg_index", 0).coerceIn(0, subBgValues.lastIndex)
+        aspectModeIndex = prefs.getInt("aspect_mode_idx", 0).coerceIn(0, aspectLabels.lastIndex)
         val defaultMemc = if (prefs.getBoolean("memc_enabled", true)) MemcRenderer.MODE_FLUID else MemcRenderer.MODE_OFF
         userMemcMode = prefs.getInt("memc_mode", defaultMemc).coerceIn(MemcRenderer.MODE_OFF, MemcRenderer.MODE_FLUID)
         sharpIndex = prefs.getInt("img_sharp_idx", 0).coerceIn(0, sharpValues.lastIndex)
@@ -187,10 +203,48 @@ class PlayerActivity : Activity() {
         applySubtitleStyle()
         applyImageEnhancements()
         applyMemcState()
+        applyAspectRatio()
 
-        // Vincular el Surface OpenGL con ExoPlayer cuando el contexto EGL esté listo
         surfaceView.setOnSurfaceReadyListener { surface ->
             player?.setVideoSurface(surface)
+        }
+
+        // Soporte táctil / ratón en la barra de progreso
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    val dur = player?.duration ?: 0L
+                    if (dur > 0) {
+                        val target = (dur * progress) / 1000L
+                        tvTime.text = "${formatTime(target)} / ${formatTime(dur)}"
+                    }
+                    resetOsdTimer()
+                }
+            }
+
+            override fun onStartTrackingTouch(sb: SeekBar?) {
+                resetOsdTimer()
+            }
+
+            override fun onStopTrackingTouch(sb: SeekBar?) {
+                val exo = player ?: return
+                val dur = exo.duration
+                if (dur > 0 && sb != null) {
+                    val target = (dur * sb.progress) / 1000L
+                    surfaceView.resetFrames()
+                    exo.seekTo(target)
+                    lastKnownPositionMs = target
+                }
+                resetOsdTimer()
+            }
+        })
+
+        // Resaltado visual claro al enfocar la barra de progreso con flecha ARRIBA
+        seekBar.setOnFocusChangeListener { _, hasFocus ->
+            updateSeekBarFocusStyle(hasFocus)
+            tvSeekHint.text = if (hasFocus) "◀ ▶ Ajustar posición  •  ▼ Volver a botones" else "▲ Sube para mover la barra"
+            tvSeekHint.setTextColor(if (hasFocus) Color.parseColor("#FFB74D") else Color.parseColor("#BBBBBB"))
+            if (hasFocus) resetOsdTimer()
         }
 
         // Eventos de botones
@@ -205,8 +259,11 @@ class PlayerActivity : Activity() {
             showTrackDialog(C.TRACK_TYPE_TEXT, "Seleccionar Subtítulos")
         }
         btnAspect.setOnClickListener {
-            isVerticalStretch = !isVerticalStretch
-            btnAspect.text = if (isVerticalStretch) "⛶ 16:9" else "⛶ Original"
+            aspectModeIndex = (aspectModeIndex + 1) % aspectLabels.size
+            getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putInt("aspect_mode_idx", aspectModeIndex)
+                .apply()
             applyAspectRatio()
             resetOsdTimer()
         }
@@ -220,7 +277,6 @@ class PlayerActivity : Activity() {
                 resetOsdTimer()
                 return@setOnClickListener
             }
-            // Ciclar: OFF -> Suave -> Fluido -> OFF
             userMemcMode = (userMemcMode + 1) % 3
             getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
                 .edit()
@@ -259,6 +315,7 @@ class PlayerActivity : Activity() {
         handleIntent(intent)
     }
 
+    @Suppress("DEPRECATION")
     private fun styleUiElements() {
         val density = resources.displayMetrics.density
         val radius = 10f * density
@@ -269,11 +326,14 @@ class PlayerActivity : Activity() {
             intArrayOf(Color.argb(180, 10, 10, 14), Color.argb(242, 8, 8, 12))
         )
 
-        tvQuickFeedback.background = GradientDrawable().apply {
-            setColor(Color.argb(215, 16, 16, 22))
-            cornerRadius = 24f * density
-            setStroke((1.5f * density).toInt(), Color.argb(90, 255, 255, 255))
+        quickFeedbackContainer.background = GradientDrawable().apply {
+            setColor(Color.argb(220, 14, 14, 20))
+            cornerRadius = 18f * density
+            setStroke((1.5f * density).toInt(), Color.argb(95, 255, 255, 255))
         }
+
+        quickSeekBar.progressDrawable?.setColorFilter(Color.parseColor("#FF9800"), PorterDuff.Mode.SRC_IN)
+        updateSeekBarFocusStyle(false)
 
         val allButtons = listOf(
             btnPlayPause, btnAudio, btnSubtitles, btnAspect, btnMemc, btnImage,
@@ -312,13 +372,27 @@ class PlayerActivity : Activity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun updateSeekBarFocusStyle(hasFocus: Boolean) {
+        val density = resources.displayMetrics.density
+        val accent = if (hasFocus) Color.parseColor("#FF9800") else Color.parseColor("#FFD54F")
+        seekBar.progressDrawable?.setColorFilter(accent, PorterDuff.Mode.SRC_IN)
+        seekBar.thumb?.setColorFilter(if (hasFocus) Color.WHITE else accent, PorterDuff.Mode.SRC_IN)
+        seekBar.background = if (hasFocus) {
+            GradientDrawable().apply {
+                setColor(Color.argb(45, 255, 152, 0))
+                cornerRadius = 8f * density
+                setStroke((1.5f * density).toInt(), Color.parseColor("#FF9800"))
+            }
+        } else {
+            null
+        }
+    }
+
     private fun applySubtitleStyle() {
         val bgColor = subBgValues[subBgIndex]
         val isTransparentBg = (bgColor == Color.TRANSPARENT)
 
-        // IMPORTANTE: En Media3 Canvas, usar EDGE_TYPE_DROP_SHADOW con fondo semitransparente
-        // hace que Android pinte una sombra negra opaca detrás de la caja, anulando la transparencia.
-        // Usamos EDGE_TYPE_OUTLINE solo en 0% y EDGE_TYPE_NONE en 30%, 60% y 100%.
         val edgeType = if (isTransparentBg) {
             CaptionStyleCompat.EDGE_TYPE_OUTLINE
         } else {
@@ -407,17 +481,28 @@ class PlayerActivity : Activity() {
         if (exo.isPlaying) {
             exo.pause()
             btnPlayPause.text = "▶"
-            if (showFeedback) showQuickFeedback("⏸ Pausado")
+            if (showFeedback) showQuickFeedback("⏸ Pausado", showProgress = false)
         } else {
             exo.play()
             btnPlayPause.text = "⏸"
-            if (showFeedback) showQuickFeedback("▶ Reproduciendo")
+            if (showFeedback) showQuickFeedback("▶ Reproduciendo", showProgress = false)
         }
     }
 
-    private fun showQuickFeedback(text: String, durationMs: Long = 1300L) {
+    private fun showQuickFeedback(
+        text: String,
+        showProgress: Boolean = false,
+        progressPermille: Int = 0,
+        durationMs: Long = 1300L
+    ) {
         tvQuickFeedback.text = text
-        tvQuickFeedback.visibility = View.VISIBLE
+        if (showProgress) {
+            quickSeekBar.visibility = View.VISIBLE
+            quickSeekBar.progress = progressPermille.coerceIn(0, 1000)
+        } else {
+            quickSeekBar.visibility = View.GONE
+        }
+        quickFeedbackContainer.visibility = View.VISIBLE
         handler.removeCallbacks(hideFeedbackRunnable)
         handler.postDelayed(hideFeedbackRunnable, durationMs)
     }
@@ -594,6 +679,7 @@ class PlayerActivity : Activity() {
         checkThermalStatus()
         applyMemcState()
         applyImageEnhancements()
+        applyAspectRatio()
         handler.post(progressRunnable)
     }
 
@@ -716,8 +802,10 @@ class PlayerActivity : Activity() {
     }
 
     private fun applyAspectRatio() {
+        val isOriginal = (aspectModeIndex == aspectLabels.lastIndex)
         val params = surfaceView.layoutParams as FrameLayout.LayoutParams
-        if (isVerticalStretch || currentVideoWidth == 0 || currentVideoHeight == 0) {
+
+        if (!isOriginal || currentVideoWidth == 0 || currentVideoHeight == 0) {
             params.width = FrameLayout.LayoutParams.MATCH_PARENT
             params.height = FrameLayout.LayoutParams.MATCH_PARENT
             params.gravity = Gravity.CENTER
@@ -735,7 +823,10 @@ class PlayerActivity : Activity() {
             }
             params.gravity = Gravity.CENTER
         }
+
         surfaceView.layoutParams = params
+        surfaceView.setVerticalZoom(aspectZooms[aspectModeIndex])
+        btnAspect.text = aspectLabels[aspectModeIndex]
     }
 
     private fun showTrackDialog(trackType: @C.TrackType Int, title: String) {
@@ -797,6 +888,61 @@ class PlayerActivity : Activity() {
             .show()
     }
 
+    private fun handleControlledSeek(direction: Long, repeat: Int, fromOsdSeekBar: Boolean) {
+        val exo = player ?: return
+        val dur = exo.duration
+        val now = SystemClock.uptimeMillis()
+
+        if (repeat == 0) {
+            isHoldingSeek = true
+            holdingFromOsdSeekBar = fromOsdSeekBar
+            pendingSeekMs = exo.currentPosition
+            totalSeekDeltaMs = 0L
+            seekStartElapsedMs = now
+            lastSeekTickElapsedMs = now
+        } else {
+            // Limitar la cadencia de repetición del control remoto a 1 paso cada 180 ms (~5.5 pasos/seg)
+            if (now - lastSeekTickElapsedMs < 180L) {
+                return
+            }
+            lastSeekTickElapsedMs = now
+        }
+
+        val heldMs = now - seekStartElapsedMs
+        // Toque corto = 10s; mantener presionado acelera de forma controlada (10s -> 20s -> 30s cada 180ms)
+        val stepMs = when {
+            repeat == 0 -> 10_000L
+            heldMs < 1_500L -> 10_000L
+            heldMs < 3_500L -> 20_000L
+            else -> 30_000L
+        }
+
+        val nextPos = pendingSeekMs + direction * stepMs
+        pendingSeekMs = if (dur > 0) nextPos.coerceIn(0L, dur) else nextPos.coerceAtLeast(0L)
+        totalSeekDeltaMs += direction * stepMs
+
+        val permille = if (dur > 0) ((pendingSeekMs * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
+
+        if (fromOsdSeekBar) {
+            seekBar.progress = permille
+            if (dur > 0) {
+                tvTime.text = "${formatTime(pendingSeekMs)} / ${formatTime(dur)}"
+            }
+            resetOsdTimer()
+        } else {
+            val arrow = if (direction > 0) "⏩" else "⏪"
+            val sign = if (totalSeekDeltaMs >= 0) "+" else "-"
+            val absSec = kotlin.math.abs(totalSeekDeltaMs) / 1000L
+            val durText = if (dur > 0) " / ${formatTime(dur)}" else ""
+            showQuickFeedback(
+                text = "$arrow ${sign}${absSec}s  •  ${formatTime(pendingSeekMs)}$durText",
+                showProgress = (dur > 0),
+                progressPermille = permille,
+                durationMs = 1800L
+            )
+        }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val exo = player ?: return super.onKeyDown(keyCode, event)
         val isOsdVisible = osdContainer.visibility == View.VISIBLE
@@ -806,6 +952,12 @@ class PlayerActivity : Activity() {
                 if (!isOsdVisible) {
                     if (event == null || event.repeatCount == 0) {
                         togglePlayPause(showFeedback = true)
+                    }
+                    return true
+                } else if (seekBar.hasFocus()) {
+                    if (event == null || event.repeatCount == 0) {
+                        togglePlayPause(showFeedback = false)
+                        resetOsdTimer()
                     }
                     return true
                 }
@@ -824,34 +976,14 @@ class PlayerActivity : Activity() {
                 }
             }
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                val direction = if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) 1L else -1L
+                val repeat = event?.repeatCount ?: 0
+
                 if (!isOsdVisible) {
-                    val direction = if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) 1L else -1L
-                    val repeat = event?.repeatCount ?: 0
-                    val dur = exo.duration
-
-                    if (repeat == 0) {
-                        isHoldingSeek = true
-                        pendingSeekMs = exo.currentPosition
-                        totalSeekDeltaMs = 0L
-                    }
-
-                    // Toque corto = 10s; toque continuo = acelera progresivamente (15s -> 30s -> 60s)
-                    val stepMs = when {
-                        repeat == 0 -> 10_000L
-                        repeat <= 4 -> 15_000L
-                        repeat <= 12 -> 30_000L
-                        else -> 60_000L
-                    }
-
-                    val nextPos = pendingSeekMs + direction * stepMs
-                    pendingSeekMs = if (dur > 0) nextPos.coerceIn(0L, dur) else nextPos.coerceAtLeast(0L)
-                    totalSeekDeltaMs += direction * stepMs
-
-                    val arrow = if (direction > 0) "⏩" else "⏪"
-                    val sign = if (totalSeekDeltaMs >= 0) "+" else "-"
-                    val absSec = kotlin.math.abs(totalSeekDeltaMs) / 1000L
-                    val durText = if (dur > 0) " / ${formatTime(dur)}" else ""
-                    showQuickFeedback("$arrow ${sign}${absSec}s  •  ${formatTime(pendingSeekMs)}$durText", 1800L)
+                    handleControlledSeek(direction, repeat, fromOsdSeekBar = false)
+                    return true
+                } else if (seekBar.hasFocus()) {
+                    handleControlledSeek(direction, repeat, fromOsdSeekBar = true)
                     return true
                 }
             }
@@ -878,12 +1010,15 @@ class PlayerActivity : Activity() {
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (isHoldingSeek && (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            val wasFromOsd = holdingFromOsdSeekBar
             isHoldingSeek = false
+            holdingFromOsdSeekBar = false
             player?.let { exo ->
                 surfaceView.resetFrames()
                 exo.seekTo(pendingSeekMs)
                 lastKnownPositionMs = pendingSeekMs
             }
+            if (wasFromOsd) resetOsdTimer()
             return true
         }
         return super.onKeyUp(keyCode, event)
@@ -895,7 +1030,7 @@ class PlayerActivity : Activity() {
         val dur = exo.duration
         if (dur > 0) {
             tvTime.text = "${formatTime(pos)} / ${formatTime(dur)}"
-            progressBar.progress = ((pos * 1000) / dur).toInt()
+            seekBar.progress = ((pos * 1000) / dur).toInt()
         }
         btnPlayPause.text = if (exo.isPlaying) "⏸" else "▶"
         osdContainer.visibility = View.VISIBLE
