@@ -24,6 +24,8 @@ class MemcRenderer(
     @Volatile var sharpness: Float = 0.0f
     @Volatile var contrast: Float = 1.0f
     @Volatile var saturation: Float = 1.0f
+    // Estirado vertical en GPU (1.0 = normal, 1.15/1.25/1.35 = elimina franjas negras sin recortar laterales)
+    @Volatile var verticalZoom: Float = 1.0f
 
     @Volatile private var hasNewFrame = false
     @Volatile private var pendingReset = false
@@ -82,6 +84,7 @@ class MemcRenderer(
     private var uCopyMatrix = -1
 
     private var uDispMatrix = -1
+    private var uDispVertZoom = -1
     private var uDispTexel = -1
     private var uDispSharp = -1
     private var uDispContrast = -1
@@ -122,12 +125,12 @@ class MemcRenderer(
     private var uWarpSat = -1
     private var uWarpOccLow = -1
     private var uWarpOccHigh = -1
+    private var uWarpVertZoom = -1
 
     private val quadBuffer: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
         .apply {
-            // X, Y, U, V (GL_TRIANGLE_STRIP)
             put(
                 floatArrayOf(
                     -1f, -1f, 0f, 0f,
@@ -164,7 +167,6 @@ class MemcRenderer(
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_BLEND)
 
-        // Textura externa para MediaCodec
         val ids = IntArray(1)
         GLES30.glGenTextures(1, ids, 0)
         extTexId = ids[0]
@@ -178,8 +180,9 @@ class MemcRenderer(
         progCopyOes = buildProgram(VS_OES, FS_OES_RAW_COPY)
         uCopyMatrix = GLES30.glGetUniformLocation(progCopyOes, "uStMatrix")
 
-        progDisplayOes = buildProgram(VS_OES, FS_OES_DISPLAY)
+        progDisplayOes = buildProgram(VS_OES_DISPLAY, FS_OES_DISPLAY)
         uDispMatrix = GLES30.glGetUniformLocation(progDisplayOes, "uStMatrix")
+        uDispVertZoom = GLES30.glGetUniformLocation(progDisplayOes, "uVerticalZoom")
         uDispTexel = GLES30.glGetUniformLocation(progDisplayOes, "uTexelSize")
         uDispSharp = GLES30.glGetUniformLocation(progDisplayOes, "uSharpness")
         uDispContrast = GLES30.glGetUniformLocation(progDisplayOes, "uContrast")
@@ -228,13 +231,12 @@ class MemcRenderer(
         uWarpSat = GLES30.glGetUniformLocation(progWarp, "uSaturation")
         uWarpOccLow = GLES30.glGetUniformLocation(progWarp, "uOccLow")
         uWarpOccHigh = GLES30.glGetUniformLocation(progWarp, "uOccHigh")
+        uWarpVertZoom = GLES30.glGetUniformLocation(progWarp, "uVerticalZoom")
 
-        // Textura 1x1 para detector global de cortes de escena
         val sc = createFboTexture(1, 1, GLES30.GL_R8, GLES30.GL_RED)
         sceneCutTex = sc.first
         sceneCutFbo = sc.second
 
-        // Crear SurfaceTexture y Surface para ExoPlayer
         releaseSurfaceOnly()
         surfaceTexture = SurfaceTexture(extTexId).apply {
             setOnFrameAvailableListener(this@MemcRenderer)
@@ -268,15 +270,15 @@ class MemcRenderer(
         val curSharp = sharpness
         val curContrast = contrast
         val curSat = saturation
+        val curVertZoom = verticalZoom.coerceIn(1.0f, 1.5f)
 
-        // Modo OFF: dibujado directo sin FBOs intermedios (mínimo consumo/calor)
+        // Modo OFF: dibujado directo sin FBOs intermedios
         if (mode == MODE_OFF) {
             hasPrevFrame = false
-            drawDirectToScreen(curSharp, curContrast, curSat)
+            drawDirectToScreen(curSharp, curContrast, curSat, curVertZoom)
             return
         }
 
-        // Asegurar FBOs asignados al tamaño actual del video
         var targetW: Int
         var targetH: Int
         synchronized(lock) {
@@ -289,15 +291,14 @@ class MemcRenderer(
 
         val nowNs = System.nanoTime()
 
-        // Parámetros según perfil seleccionado: Suave (1) vs Fluido (2)
+        // Umbrales calibrados para mantener fondos quietos estables y mayor fluidez en PowerVR/Mali
         val isSoft = (mode == MODE_SOFT)
-        val noiseThresh = if (isSoft) 0.022f else 0.014f
-        val zeroGain = if (isSoft) 0.62f else 0.78f
-        val maxDisp = if (isSoft) 5.0f else 8.0f
-        val occLow = if (isSoft) 0.08f else 0.12f
-        val occHigh = if (isSoft) 0.20f else 0.28f
+        val noiseThresh = if (isSoft) 0.018f else 0.009f
+        val zeroGain = if (isSoft) 0.72f else 0.90f
+        val maxDisp = if (isSoft) 5.5f else 8.0f
+        val occLow = if (isSoft) 0.10f else 0.15f
+        val occHigh = if (isSoft) 0.24f else 0.34f
 
-        // Solo al llegar un fotograma nuevo (24/25/30 Hz) ejecutamos la pirámide de movimiento
         if (gotNewFrame) {
             if (lastFrameNs != 0L) {
                 val delta = nowNs - lastFrameNs
@@ -323,7 +324,7 @@ class MemcRenderer(
             GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, extTexId)
             drawQuad()
 
-            // Pase 2A: Luminancia 1/8 (240x135 en 1080p)
+            // Pase 2A: Luminancia 1/8
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, lumaFbo[currIdx])
             GLES30.glViewport(0, 0, lumaW, lumaH)
             GLES30.glUseProgram(progLuma)
@@ -333,7 +334,7 @@ class MemcRenderer(
             GLES30.glUniform2f(uLumaSrcTexel, 1f / allocatedW, 1f / allocatedH)
             drawQuad()
 
-            // Pase 2B: Luminancia 1/16 (120x68 en 1080p)
+            // Pase 2B: Luminancia 1/16
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, coarseLumaFbo[currIdx])
             GLES30.glViewport(0, 0, coarseW, coarseH)
             GLES30.glUseProgram(progDown2)
@@ -344,7 +345,7 @@ class MemcRenderer(
             drawQuad()
 
             if (hasPrevFrame) {
-                // Pase 2C: Detector global de corte de cámara (1x1 px)
+                // Pase 2C: Detector global de corte de cámara
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, sceneCutFbo)
                 GLES30.glViewport(0, 0, 1, 1)
                 GLES30.glUseProgram(progSceneCut)
@@ -356,7 +357,7 @@ class MemcRenderer(
                 GLES30.glUniform1i(uScCurr, 1)
                 drawQuad()
 
-                // Pase 3A: Flujo óptico grueso 1/16 con verificación de movimiento cero
+                // Pase 3A: Flujo óptico grueso 1/16
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mvCoarseFbo)
                 GLES30.glViewport(0, 0, coarseW, coarseH)
                 GLES30.glUseProgram(progMeCoarse)
@@ -369,7 +370,7 @@ class MemcRenderer(
                 GLES30.glUniform2f(uCoarseTexel, 1f / coarseW, 1f / coarseH)
                 drawQuad()
 
-                // Pase 3B: Refinamiento fino 1/8 + umbral de ruido + verificación vs movimiento cero
+                // Pase 3B: Refinamiento fino 1/8
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mvFboA)
                 GLES30.glViewport(0, 0, lumaW, lumaH)
                 GLES30.glUseProgram(progMeFine)
@@ -388,7 +389,7 @@ class MemcRenderer(
                 GLES30.glUniform1f(uFineMaxDisp, maxDisp)
                 drawQuad()
 
-                // Pase 4: Filtro de Mediana 3x3 (borra bloques aislados temblando y preserva bordes)
+                // Pase 4: Filtro de Mediana 3x3
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mvFboB)
                 GLES30.glViewport(0, 0, lumaW, lumaH)
                 GLES30.glUseProgram(progMvMedian)
@@ -400,12 +401,12 @@ class MemcRenderer(
             }
         }
 
-        // Pase 5 (60 Hz): Warping bidireccional suave + CAS alineado + Contraste/Color
         if (!hasPrevFrame) {
-            drawDirectToScreen(curSharp, curContrast, curSat)
+            drawDirectToScreen(curSharp, curContrast, curSat, curVertZoom)
             return
         }
 
+        // Pase 5 (60 Hz): Warping + Estirado Vertical sin recorte lateral + Post-procesado
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
 
@@ -437,16 +438,18 @@ class MemcRenderer(
         GLES30.glUniform1f(uWarpSat, curSat)
         GLES30.glUniform1f(uWarpOccLow, occLow)
         GLES30.glUniform1f(uWarpOccHigh, occHigh)
+        GLES30.glUniform1f(uWarpVertZoom, curVertZoom)
         drawQuad()
     }
 
-    private fun drawDirectToScreen(sharp: Float, cont: Float, sat: Float) {
+    private fun drawDirectToScreen(sharp: Float, cont: Float, sat: Float, vertZoom: Float) {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
         val w = if (videoWidth > 0) videoWidth else surfaceWidth
         val h = if (videoHeight > 0) videoHeight else surfaceHeight
         GLES30.glUseProgram(progDisplayOes)
         GLES30.glUniformMatrix4fv(uDispMatrix, 1, false, stMatrix, 0)
+        GLES30.glUniform1f(uDispVertZoom, vertZoom)
         GLES30.glUniform2f(uDispTexel, 1f / w, 1f / h)
         GLES30.glUniform1f(uDispSharp, sharp)
         GLES30.glUniform1f(uDispContrast, cont)
@@ -607,6 +610,21 @@ class MemcRenderer(
             }
         """.trimIndent()
 
+        // Estira verticalmente alrededor del centro SIN recortar los laterales (X intacto)
+        private val VS_OES_DISPLAY = """
+            #version 300 es
+            layout(location = 0) in vec2 aPos;
+            layout(location = 1) in vec2 aTexCoord;
+            uniform mat4 uStMatrix;
+            uniform float uVerticalZoom;
+            out vec2 vTexCoord;
+            void main() {
+                gl_Position = vec4(aPos, 0.0, 1.0);
+                float zy = clamp((aTexCoord.y - 0.5) / uVerticalZoom + 0.5, 0.0, 1.0);
+                vTexCoord = (uStMatrix * vec4(aTexCoord.x, zy, 0.0, 1.0)).xy;
+            }
+        """.trimIndent()
+
         private val FS_OES_RAW_COPY = """
             #version 300 es
             #extension GL_OES_EGL_image_external_essl3 : require
@@ -704,7 +722,6 @@ class MemcRenderer(
             }
         """.trimIndent()
 
-        // Detector global de corte de escena (cuadrícula 5x5 sobre mapa 1/16)
         private val FS_SCENE_CUT = """
             #version 300 es
             precision highp float;
@@ -738,7 +755,6 @@ class MemcRenderer(
             }
         """.trimIndent()
 
-        // Nivel 1 (1/16): Lucas-Kanade en highp con umbral de ruido previo y chequeo contra movimiento cero
         private val FS_ME_COARSE = """
             #version 300 es
             precision highp float;
@@ -749,7 +765,7 @@ class MemcRenderer(
             out vec4 fragColor;
 
             const float MAX_DISP = 4.0;
-            const float REG_LAMBDA = 0.0020;
+            const float REG_LAMBDA = 0.0012;
 
             float patchSad(vec2 uv, vec2 flowPx) {
                 vec2 halfShift = flowPx * 0.5 * uTexelSize;
@@ -804,7 +820,7 @@ class MemcRenderer(
                 }
 
                 float det = sxx * syy - sxy * sxy;
-                if (det < 1e-7) return vec2(0.0);
+                if (det < 1e-8) return vec2(0.0);
 
                 vec2 dv = vec2(
                     -(syy * sxt - sxy * syt),
@@ -816,7 +832,7 @@ class MemcRenderer(
 
             void main() {
                 float sadZero = patchSad(vTexCoord, vec2(0.0));
-                if (sadZero < 0.010) {
+                if (sadZero < 0.008) {
                     fragColor = vec4(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
                     return;
                 }
@@ -825,9 +841,8 @@ class MemcRenderer(
                 v = clamp(v + lkStep(vTexCoord, v), vec2(-MAX_DISP), vec2(MAX_DISP));
                 v = clamp(v + lkStep(vTexCoord, v), vec2(-MAX_DISP), vec2(MAX_DISP));
 
-                // Rechazar vectores falsos que no mejoran claramente sobre dejar el bloque quieto
                 float sadMoved = patchSad(vTexCoord, v);
-                if (sadMoved >= sadZero * 0.85) {
+                if (sadMoved >= sadZero * 0.95) {
                     v = vec2(0.0);
                 }
 
@@ -836,7 +851,6 @@ class MemcRenderer(
             }
         """.trimIndent()
 
-        // Nivel 2 (1/8): Refinamiento fino + umbral de ruido temporal + verificación estricta vs movimiento cero
         private val FS_ME_FINE = """
             #version 300 es
             precision highp float;
@@ -851,7 +865,7 @@ class MemcRenderer(
             out vec4 fragColor;
 
             const float MAX_ENC = 8.0;
-            const float REG_LAMBDA = 0.0020;
+            const float REG_LAMBDA = 0.0012;
 
             float patchSad(vec2 uv, vec2 flowPx) {
                 vec2 halfShift = flowPx * 0.5 * uTexelSize;
@@ -906,7 +920,7 @@ class MemcRenderer(
                 }
 
                 float det = sxx * syy - sxy * sxy;
-                if (det < 1e-7) return vec2(0.0);
+                if (det < 1e-8) return vec2(0.0);
 
                 vec2 dv = vec2(
                     -(syy * sxt - sxy * syt),
@@ -917,7 +931,6 @@ class MemcRenderer(
             }
 
             void main() {
-                // Regla 1: Zona estática / solo grano de compresión -> 0 exacto sin gastar iteraciones
                 float sadZero = patchSad(vTexCoord, vec2(0.0));
                 if (sadZero < uNoiseThresh) {
                     fragColor = vec4(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
@@ -930,7 +943,6 @@ class MemcRenderer(
                 v = clamp(v + lkStep(vTexCoord, v), vec2(-uMaxDisp), vec2(uMaxDisp));
                 v = clamp(v + lkStep(vTexCoord, v), vec2(-uMaxDisp), vec2(uMaxDisp));
 
-                // Regla 2: Verificación contra movimiento cero (elimina temblor en cortinas, libros y líneas verticales)
                 float sadMoved = patchSad(vTexCoord, v);
                 float finalErr = sadMoved;
                 if (sadMoved >= sadZero * uZeroGain) {
@@ -938,13 +950,12 @@ class MemcRenderer(
                     finalErr = sadZero;
                 }
 
-                float conf = 1.0 - smoothstep(0.12, 0.28, finalErr);
+                float conf = 1.0 - smoothstep(0.14, 0.32, finalErr);
                 vec2 encoded = floor((v / MAX_ENC) * 127.0 + 128.5) / 255.0;
                 fragColor = vec4(encoded, conf, 1.0);
             }
         """.trimIndent()
 
-        // Filtro de Mediana 3x3 exacto (borra bloques aislados temblando y preserva bordes nítidos)
         private val FS_MV_MEDIAN = """
             #version 300 es
             precision mediump float;
@@ -987,7 +998,7 @@ class MemcRenderer(
                 float mc = median9(c0.b, c1.b, c2.b, c3.b, c4.b, c5.b, c6.b, c7.b, c8.b);
 
                 vec2 v = ((vec2(mx, my) * 255.0) - 128.0) / 127.0 * MAX_ENC;
-                if (length(v) < 0.06) {
+                if (length(v) < 0.05) {
                     v = vec2(0.0);
                 }
 
@@ -996,7 +1007,6 @@ class MemcRenderer(
             }
         """.trimIndent()
 
-        // Warping bidireccional sin saltos bruscos en oclusión + CAS espacialmente alineado + Contraste/Color
         private val FS_WARP = """
             #version 300 es
             precision mediump float;
@@ -1013,34 +1023,40 @@ class MemcRenderer(
             uniform float uSaturation;
             uniform float uOccLow;
             uniform float uOccHigh;
+            uniform float uVerticalZoom;
             out vec4 fragColor;
 
             const float MAX_ENC = 8.0;
 
             void main() {
-                float sceneValid = texture(uSceneTex, vec2(0.5)).r;
-                vec3 prevRaw = texture(uPrevTex, vTexCoord).rgb;
-                vec3 currRaw = texture(uCurrTex, vTexCoord).rgb;
+                // Estirado vertical sin recortar laterales (elimina franjas negras horizontales)
+                vec2 baseUv = vec2(
+                    vTexCoord.x,
+                    clamp((vTexCoord.y - 0.5) / uVerticalZoom + 0.5, 0.0, 1.0)
+                );
 
-                // Corte instantáneo solo en cambios de cámara; transición suave en el resto para evitar vibración
+                float sceneValid = texture(uSceneTex, vec2(0.5)).r;
+                vec3 prevRaw = texture(uPrevTex, baseUv).rgb;
+                vec3 currRaw = texture(uCurrTex, baseUv).rgb;
+
                 float smoothSwitch = smoothstep(0.25, 0.75, uAlpha);
                 vec3 crispFallback = (uAlpha < 0.5) ? prevRaw : currRaw;
                 vec3 smoothFallback = mix(prevRaw, currRaw, smoothSwitch);
 
-                vec2 uvPrev = vTexCoord;
-                vec2 uvCurr = vTexCoord;
+                vec2 uvPrev = baseUv;
+                vec2 uvCurr = baseUv;
                 vec3 c;
 
                 if (sceneValid < 0.05) {
                     c = crispFallback;
                 } else {
-                    vec3 mvData = texture(uMvTex, vTexCoord).rgb;
+                    vec3 mvData = texture(uMvTex, baseUv).rgb;
                     vec2 flowPx = ((mvData.rg * 255.0) - 128.0) / 127.0 * MAX_ENC;
                     float conf = mvData.b * sceneValid;
 
                     vec2 flowUv = flowPx / uLumaSize;
-                    uvPrev = clamp(vTexCoord - flowUv * uAlpha, 0.0, 1.0);
-                    uvCurr = clamp(vTexCoord + flowUv * (1.0 - uAlpha), 0.0, 1.0);
+                    uvPrev = clamp(baseUv - flowUv * uAlpha, 0.0, 1.0);
+                    uvCurr = clamp(baseUv + flowUv * (1.0 - uAlpha), 0.0, 1.0);
 
                     vec3 prevCol = texture(uPrevTex, uvPrev).rgb;
                     vec3 currCol = texture(uCurrTex, uvCurr).rgb;
@@ -1056,7 +1072,6 @@ class MemcRenderer(
                     c = mix(smoothFallback, smartWarped, conf * severeMismatch);
                 }
 
-                // Nitidez adaptativa CAS muestreada sobre las coordenadas deformadas (cero desfase de bordes)
                 if (uSharpness > 0.01) {
                     vec3 dc; vec3 n; vec3 s; vec3 e; vec3 w;
                     if (uAlpha < 0.5) {
@@ -1079,7 +1094,6 @@ class MemcRenderer(
                     c = clamp(c + detail * (uSharpness * 1.35) * sqrt(amp), 0.0, 1.0);
                 }
 
-                // Contraste y Saturación editables
                 c = clamp((c - 0.5) * uContrast + 0.5, 0.0, 1.0);
                 float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
                 c = clamp(mix(vec3(luma), c, uSaturation), 0.0, 1.0);
