@@ -18,7 +18,6 @@ class MemcGLSurfaceView @JvmOverloads constructor(
 
     init {
         setEGLContextClientVersion(3)
-        // Al salir a Stremio se destruye el contexto EGL y se libera el 100% de la VRAM
         preserveEGLContextOnPause = false
 
         renderer = MemcRenderer(
@@ -64,6 +63,13 @@ class MemcGLSurfaceView @JvmOverloads constructor(
         renderer.sharpness = sharpness
         renderer.contrast = contrast
         renderer.saturation = saturation
+        if (renderMode == RENDERMODE_WHEN_DIRTY) {
+            requestRender()
+        }
+    }
+
+    fun setVerticalZoom(zoom: Float) {
+        renderer.verticalZoom = zoom.coerceIn(1.0f, 1.5f)
         if (renderMode == RENDERMODE_WHEN_DIRTY) {
             requestRender()
         }
